@@ -1,0 +1,161 @@
+Welcome file
+Welcome file
+# LearnFlow LMS — Authentication & Registration BRD
+
+**Feature:** User Registration, Login, JWT Issuing, Password Reset  
+**Team:** LearnFlow LMS (FastAPI + React 19 + Postgres 17, JWT auth)  
+**Date:** 2026-06-27  
+**Author:** Business Analyst
+
+---
+
+## 1. Business Requirements
+
+### 1.1 Purpose
+
+LearnFlow must allow learners and instructors to create accounts, authenticate securely, and recover access when credentials are lost. This capability is a prerequisite for all personalised learning, progress tracking, and role-based content delivery within the platform.
+
+### 1.2 Scope
+
+This document covers:
+
+- Learner and instructor self-registration
+- Email/password login with JWT issuance
+- JWT refresh and secure session management
+- Self-service password reset via email
+
+Out of scope: SSO/OAuth federation, admin-provisioned accounts, MFA (deferred to a later sprint).
+
+### 1.3 Business Objectives
+
+- Reduce friction to onboarding by providing a self-service registration flow completable in under two minutes.
+- Protect user data through industry-standard JWT-based stateless authentication (HS256 or RS256 signing, short-lived access tokens, rotating refresh tokens).
+- Minimise locked-out users via an automated password reset flow, reducing support ticket volume.
+
+### 1.4 Stakeholders
+
+| Role | Interest |
+|---|---|
+| Learner | Quick, friction-free signup and login |
+| Instructor | Reliable access to content-management tools |
+| Platform Admin | Audit trail, token revocation capability |
+| Security Team | Token hygiene, brute-force protection |
+
+### 1.5 Assumptions & Constraints
+
+- The FastAPI backend issues JWTs; React 19 stores only the access token in memory and the refresh token in an HttpOnly cookie.
+- Postgres 17 is the authoritative store for user credentials (bcrypt-hashed passwords) and refresh-token allowlists.
+- Password reset links expire after 30 minutes and are single-use.
+- Rate limiting (e.g., 5 failed logins per 15 minutes per IP) is enforced at the API gateway.
+
+---
+
+## 2. User Stories
+
+### 2.1 Registration
+
+**US-01**  
+As a **prospective learner**,  
+I want to **register with my name, email, and password**,  
+so that **I have a personal LearnFlow account to track my courses and progress.**
+
+**US-02**  
+As a **prospective instructor**,  
+I want to **register and select the "Instructor" role during sign-up**,  
+so that **I can access course-creation tools once my account is approved.**
+
+### 2.2 Login & JWT Issuance
+
+**US-03**  
+As a **registered learner or instructor**,  
+I want to **log in with my email and password and receive a session token**,  
+so that **I can access protected areas of LearnFlow without re-entering credentials on every page.**
+
+**US-04**  
+As an **authenticated user**,  
+I want my **access token to be silently refreshed before it expires**,  
+so that **my session stays alive during active use without requiring me to log in again.**
+
+### 2.3 Password Reset
+
+**US-05**  
+As a **user who has forgotten their password**,  
+I want to **request a password reset link sent to my registered email**,  
+so that **I can regain access to my account without contacting support.**
+
+**US-06**  
+As a **user who received a reset link**,  
+I want to **set a new password using that link**,  
+so that **my account is secured with credentials only I know.**
+
+---
+
+## 3. Acceptance Criteria
+
+### 3.1 Registration (US-01, US-02)
+
+**Given** a visitor submits the registration form with a valid unique email, a display name, and a password meeting complexity rules (≥ 8 chars, ≥ 1 uppercase, ≥ 1 digit),  
+**When** the `POST /api/v1/auth/register` request is processed,  
+**Then** the system creates the user record in Postgres with a bcrypt-hashed password, returns HTTP 201 with the user's ID and role, and sends a verification email to the supplied address.
+
+**Given** a visitor submits a registration form with an email that already exists,  
+**When** the request is processed,  
+**Then** the API returns HTTP 409 Conflict with the message "An account with this email already exists" and no new record is created.
+
+**Given** a visitor submits a password shorter than 8 characters or missing required character types,  
+**When** the request is processed,  
+**Then** the API returns HTTP 422 Unprocessable Entity with field-level validation messages and no record is created.
+
+### 3.2 Login & JWT Issuance (US-03, US-04)
+
+**Given** a registered user submits their correct email and password to `POST /api/v1/auth/login`,  
+**When** the credentials are validated,  
+**Then** the API returns HTTP 200 with a signed JWT access token (15-minute expiry) in the response body and sets an HttpOnly `refresh_token` cookie (7-day expiry, `SameSite=Strict`, `Secure`).
+
+**Given** a user submits an incorrect password,  
+**When** the login request is processed,  
+**Then** the API returns HTTP 401 Unauthorized with the message "Invalid email or password" (no indication of which field is wrong) and increments the failed-attempt counter for that account/IP.
+
+**Given** a user's access token is within 60 seconds of expiry and they make any authenticated request,  
+**When** the React client detects the near-expiry via the `exp` claim,  
+**Then** it silently calls `POST /api/v1/auth/refresh` with the HttpOnly cookie, receives a new access token, and retries the original request without user interruption.
+
+**Given** a user's refresh token has been revoked or has expired,  
+**When** the client calls `POST /api/v1/auth/refresh`,  
+**Then** the API returns HTTP 401, the client clears the in-memory token, and redirects the user to the login page.
+
+### 3.3 Password Reset (US-05, US-06)
+
+**Given** a user submits their registered email to `POST /api/v1/auth/password-reset/request`,  
+**When** the request is processed,  
+**Then** the system generates a cryptographically random single-use token (SHA-256 stored in Postgres), sends an email containing a reset link (`/reset-password?token=<token>`), and returns HTTP 200 with the message "If that email is registered, a reset link has been sent" (regardless of whether the email exists, to prevent enumeration).
+
+**Given** a user clicks a valid, unexpired (< 30 min) reset link and submits a new password,  
+**When** `POST /api/v1/auth/password-reset/confirm` is called with the token and new password,  
+**Then** the system updates the user's password hash, invalidates all existing refresh tokens for that user, marks the reset token as used, and returns HTTP 200 with the message "Password updated successfully."
+
+**Given** a user attempts to use an expired or already-used reset token,  
+**When** the confirm request is processed,  
+**Then** the API returns HTTP 400 Bad Request with the message "This reset link is invalid or has expired."
+
+---
+
+## 4. Non-Functional Requirements
+
+- **Performance:** Login and registration endpoints must respond in < 300 ms at p95 under 200 concurrent users.
+- **Security:** Passwords stored with bcrypt (cost factor ≥ 12). All auth endpoints served over HTTPS only.
+- **Observability:** Failed login attempts and password reset requests logged with timestamp, masked email, and IP for audit.
+- **Accessibility:** React registration and login forms must meet WCAG 2.1 AA (labels, error states, keyboard navigation).
+
+---
+
+## 5. Open Questions
+
+| # | Question | Owner | Due |
+|---|---|---|---|
+| 1 | Should instructor accounts require admin approval before activation, or self-activate on email verification? | Product | TBD |
+| 2 | What is the agreed bcrypt cost factor — 12 or higher given expected server spec? | Security / Infra | TBD |
+| 3 | Is email verification required before first login, or can users log in immediately after registration? | Product | TBD |
+| 4 | Should we implement account lockout after N failed attempts, or rely solely on rate limiting at the gateway? | Security | TBD |
+
+Markdown 7843 bytes 1191 words 158 lines Ln 9, Col 0HTML 6112 characters 1112 words 123 paragraphs
